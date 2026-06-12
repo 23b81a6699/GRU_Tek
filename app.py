@@ -422,7 +422,14 @@ elif page == "📈 Model Insights":
     st.markdown('<div class="section-title">📈 Training History</div>', unsafe_allow_html=True)
 
     hist = meta["history"]
-    epochs = list(range(1, len(hist["accuracy"]) + 1))
+    # Check for common key variations like 'accuracy', 'train_acc', or 'acc'
+    acc_key = "accuracy" if "accuracy" in hist else ("train_acc" if "train_acc" in hist else "acc")
+
+    if acc_key in hist:
+        epochs = list(range(1, len(hist[acc_key]) + 1))
+    else:
+        # If no recognized accuracy list exists, safely fallback to tracking lengths of any other metric list (e.g., loss)
+        epochs = list(range(1, len(next(iter(hist.values()))) + 1))
 
     tab1, tab2 = st.tabs(["Accuracy", "Loss"])
     with tab1:
