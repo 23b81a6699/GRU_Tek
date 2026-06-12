@@ -477,6 +477,74 @@ Loss      : CrossEntropyLoss
 """, language="text")
 
 # ══════════════════════════════════════════════════════════════════════════════
+# PAGE: MODEL INSIGHTS
+# ══════════════════════════════════════════════════════════════════════════════
+elif page == "📈 Model Insights":
+    st.markdown('<div class="section-title">📈 Training History</div>', unsafe_allow_html=True)
+
+    hist = meta["history"]
+    
+    # Safely identify metric keys (PyTorch commonly names them 'train_acc', 'val_acc', 'train_loss', etc.)
+    acc_key = "accuracy" if "accuracy" in hist else ("train_acc" if "train_acc" in hist else "acc")
+    val_acc_key = "val_accuracy" if "val_accuracy" in hist else ("val_acc" if "val_acc" in hist else None)
+    
+    loss_key = "loss" if "loss" in hist else ("train_loss" if "train_loss" in hist else "loss")
+    val_loss_key = "val_loss" if "val_loss" in hist else None
+
+    # Determine number of epochs based on whatever key is present
+    base_key = acc_key if acc_key in hist else loss_key
+    epochs = list(range(1, len(hist[base_key]) + 1))
+
+    tab1, tab2 = st.tabs(["Accuracy", "Loss"])
+    with tab1:
+        acc_dict = {"Train Accuracy": hist[acc_key]}
+        if val_acc_key and val_acc_key in hist:
+            acc_dict["Val Accuracy"] = hist[val_acc_key]
+            
+        df_acc = pd.DataFrame(acc_dict, index=epochs)
+        st.line_chart(df_acc)
+        
+    with tab2:
+        loss_dict = {"Train Loss": hist[loss_key]}
+        if val_loss_key and val_loss_key in hist:
+            loss_dict["Val Loss"] = hist[val_loss_key]
+            
+        df_loss = pd.DataFrame(loss_dict, index=epochs)
+        st.line_chart(df_loss)
+
+    st.markdown('<div class="section-title">📋 Per-Class Metrics</div>', unsafe_allow_html=True)
+    r = meta["report"]
+    rows = []
+    for cls in CLASSES:
+        if cls in r:
+            rows.append({
+                "Activity":  f"{ACTIVITY_ICONS.get(cls,'')} {cls}",
+                "Precision": f"{r[cls]['precision']*100:.2f}%",
+                "Recall":    f"{r[cls]['recall']*100:.2f}%",
+                "F1-Score":  f"{r[cls]['f1-score']*100:.2f}%",
+                "Support":   int(r[cls]["support"]),
+            })
+    st.dataframe(pd.DataFrame(rows).set_index("Activity"), use_container_width=True)
+
+    st.markdown('<div class="section-title">🏗️ GRU Architecture</div>', unsafe_allow_html=True)
+    st.code("""
+Model: Sequential (PyTorch GRU-based)
+─────────────────────────────────────────────
+ Layer                     Output Shape
+─────────────────────────────────────────────
+ gru1 (GRU)                 (None, 1, 128)
+ bn1 (BatchNorm1d)          (None, 1, 128)
+ gru2 (GRU)                 (None, 64)
+ bn2 (BatchNorm1d)          (None, 64)
+ fc1 (Linear + ReLU)        (None, 64)
+ fc2 (Linear + Logits)      (None, 6)
+─────────────────────────────────────────────
+Optimizer : Adam
+Loss      : CrossEntropyLoss
+""", language="text")
+    
+    
+# ══════════════════════════════════════════════════════════════════════════════
 # PAGE: ABOUT
 # ══════════════════════════════════════════════════════════════════════════════
 elif page == "ℹ️ About":
