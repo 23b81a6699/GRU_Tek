@@ -1,11 +1,11 @@
 import streamlit as st
+import torch
+import torch.nn as nn
 import numpy as np
 import pandas as pd
 import json
-import joblib
 import os
 import time
-from tensorflow.keras.models import load_model
 
 # ── Page Config ──────────────────────────────────────────────────────────────
 st.set_page_config(
@@ -18,7 +18,7 @@ st.set_page_config(
 # ── Custom CSS ────────────────────────────────────────────────────────────────
 st.markdown("""
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Inter:wght@300;400;600;700&display=swap');
+@import url('https://fonts.googleapis.com/css2?family=Inter:wght=300;400;600;700&display=swap');
 
 html, body, [class*="css"] { font-family: 'Inter', sans-serif; }
 
@@ -107,21 +107,78 @@ html, body, [class*="css"] { font-family: 'Inter', sans-serif; }
 </style>
 """, unsafe_allow_html=True)
 
+# ── PyTorch Architecture Setup ────────────────────────────────────────────────
+class GRUClassifier(nn.Module):
+    def __init__(self, input_size, hidden_size_1, hidden_size_2, num_classes):
+        super().__init__()
+        
+        # Exact layer definitions matched to your trained weights file
+        self.gru1 = nn.GRU(input_size, hidden_size_1, batch_first=True)
+        self.bn1 = nn.BatchNorm1d(hidden_size_1)
+        
+        self.gru2 = nn.GRU(hidden_size_1, hidden_size_2, batch_first=True)
+        self.bn2 = nn.BatchNorm1d(hidden_size_2)
+        
+        self.fc1 = nn.Linear(hidden_size_2, hidden_size_2) 
+        self.fc2 = nn.Linear(hidden_size_2, num_classes)
+
+    def forward(self, x):
+        # Layer 1
+        out, _ = self.gru1(x)
+        out = out.transpose(1, 2)
+        out = self.bn1(out)
+        out = out.transpose(1, 2)
+        
+        # Layer 2
+        out, h2 = self.gru2(out)
+        
+        # Batch normalization on the final hidden state element
+        h_last = h2[-1]
+        h_last = self.bn2(h_last)
+        
+        # Dense stack
+        out = torch.relu(self.fc1(h_last))
+        out = self.fc2(out)
+        return out
+
 # ── Load artifacts ────────────────────────────────────────────────────────────
 MODEL_DIR = os.path.join(os.path.dirname(__file__), "model")
 
-@st.cache_resource(show_spinner="Loading model…")
+@st.cache_resource(show_spinner="Loading PyTorch model & metadata…")
 def load_artifacts():
-    model   = load_model(os.path.join(MODEL_DIR, "gru_model.keras"))
-    scaler  = joblib.load(os.path.join(MODEL_DIR, "scaler.pkl"))
-    le      = joblib.load(os.path.join(MODEL_DIR, "label_encoder.pkl"))
-    with open(os.path.join(MODEL_DIR, "model_meta.json")) as f:
+    # Load parameters structure out of metadata.json
+    with open(os.path.join(MODEL_DIR, "metadata.json")) as f:
         meta = json.load(f)
-    return model, scaler, le, meta
+        
+    input_size = int(meta["num_features"])
+    num_classes = len(meta["classes"])
+    
+    # Hidden configurations confirmed by layer diagnostics
+    hidden_size_1 = 128
+    hidden_size_2 = 64
 
-model, scaler, le, meta = load_artifacts()
-CLASSES = meta["classes"]
-NUM_FEATURES = meta["num_features"]
+    # Build the matching model shell
+    model = GRUClassifier(
+        input_size=input_size, 
+        hidden_size_1=hidden_size_1, 
+        hidden_size_2=hidden_size_2, 
+        num_classes=num_classes
+    )
+    
+    # Load training checkpoint file directly to CPU
+    model.load_state_dict(torch.load(os.path.join(MODEL_DIR, "gru_model.pth"), map_location="cpu"))
+    model.eval()
+    
+    return model, meta
+
+try:
+    model, meta = load_artifacts()
+    CLASSES = meta["classes"]
+    NUM_FEATURES = meta["num_features"]
+except Exception as e:
+    st.error("⚠️ Model compilation failed. Verify artifacts structure matches configuration weights.")
+    st.exception(e)
+    st.stop()
 
 # ── Helpers ───────────────────────────────────────────────────────────────────
 ACTIVITY_COLORS = {
@@ -138,10 +195,22 @@ ACTIVITY_ICONS = {
 }
 
 def predict(features: np.ndarray):
-    x = scaler.transform(features.reshape(1, -1))
-    x = x.reshape(1, 1, NUM_FEATURES)
-    probs = model.predict(x, verbose=0)[0]
-    idx   = int(np.argmax(probs))
+    # Ensure raw input reaches exact input_size length via trailing zero pads
+    if len(features) < NUM_FEATURES:
+        padding_size = NUM_FEATURES - len(features)
+        features = np.pad(features, (0, padding_size), 'constant', constant_values=0)
+    elif len(features) > NUM_FEATURES:
+        features = features[:NUM_FEATURES]
+        
+    # Shape raw tensor data structure into: (batch_size, sequence_length, features)
+    input_tensor = torch.tensor(features, dtype=torch.float32).unsqueeze(0).unsqueeze(0)
+    
+    with torch.no_grad():
+        logits = model(input_tensor)
+        # Apply Softmax to raw logits outputs to construct genuine percentage distributions
+        probs = torch.softmax(logits, dim=1).squeeze(0).numpy()
+        idx = int(np.argmax(probs))
+        
     return CLASSES[idx], probs, idx
 
 def conf_bar(label, pct, color):
@@ -164,13 +233,13 @@ with st.sidebar:
     st.markdown(f"""
     | Property | Value |
     |---|---|
-    | Architecture | Stacked GRU |
+    | Architecture | PyTorch Stacked GRU |
     | Input Features | {NUM_FEATURES} |
     | Classes | {len(CLASSES)} |
     | Test Accuracy | **{meta['test_accuracy']*100:.2f}%** |
     """)
     st.markdown("---")
-    st.markdown("<small>Built with TensorFlow · Streamlit</small>", unsafe_allow_html=True)
+    st.markdown("<small>Built with PyTorch · Streamlit</small>", unsafe_allow_html=True)
 
 # ── HERO ──────────────────────────────────────────────────────────────────────
 st.markdown("""
@@ -207,8 +276,8 @@ if page == "🏠 Home":
 
     with left:
         st.markdown('<div class="section-title">🎛️ Single Prediction</div>', unsafe_allow_html=True)
-        input_mode = st.radio("Input Mode", ["Upload CSV row", "Random test sample", "Manual slider (first 10 features)"],
-                              horizontal=True)
+        input_mode = st.radio("Input Mode", ["Upload CSV row", "Random test sample", "Manual Fields (8 Features)"],
+                             horizontal=True)
 
         features = None
 
@@ -245,14 +314,14 @@ if page == "🏠 Home":
                 if st.session_state.get("true_label"):
                     st.info(f"🏷️ True label: **{st.session_state['true_label']}**")
 
-        else:  # Manual sliders
-            st.caption("Adjust the first 10 sensor features (rest set to 0)")
+        else:  # Manual Grid Layout for 8 features (zero padded)
+            st.caption(f"Configure the primary 8 parameters. Remaining {NUM_FEATURES - 8} features will be auto-filled.")
             vals = []
-            cols = st.columns(2)
-            for i in range(10):
-                with cols[i % 2]:
-                    vals.append(st.slider(f"Feature {i+1}", -3.0, 3.0, 0.0, 0.01, key=f"f{i}"))
-            features = np.array(vals + [0.0] * (NUM_FEATURES - 10))
+            grid_cols = st.columns(2)
+            for i in range(8):
+                with grid_cols[i % 2]:
+                    vals.append(st.number_input(f"Feature {i+1}", value=0.0, step=0.1, key=f"f_manual_{i}"))
+            features = np.array(vals)
 
         if features is not None:
             if st.button("🔍 Predict Activity", type="primary", use_container_width=True):
@@ -309,11 +378,22 @@ elif page == "📊 Batch Predict":
         st.write(f"Shape: **{df.shape}** — predicting {len(df)} rows…")
 
         X = df.values.astype(float)
-        X_s = scaler.transform(X)
-        X_r = X_s.reshape(X_s.shape[0], 1, X_s.shape[1])
+        
+        # Adjust dimensions safely on structural bulk arrays
+        if X.shape[1] < NUM_FEATURES:
+            pad_width = ((0, 0), (0, NUM_FEATURES - X.shape[1]))
+            X = np.pad(X, pad_width, 'constant', constant_values=0)
+        elif X.shape[1] > NUM_FEATURES:
+            X = X[:, :NUM_FEATURES]
+
+        # Shape matrix directly into batches of shapes -> (batch_size, 1, 562)
+        X_tensor = torch.tensor(X, dtype=torch.float32).unsqueeze(1)
 
         with st.spinner("Running batch inference…"):
-            probs_all = model.predict(X_r, verbose=0)
+            with torch.no_grad():
+                logits_all = model(X_tensor)
+                probs_all = torch.softmax(logits_all, dim=1).numpy()
+                
         preds = [CLASSES[i] for i in np.argmax(probs_all, axis=1)]
         confs = np.max(probs_all, axis=1)
 
@@ -374,24 +454,20 @@ elif page == "📈 Model Insights":
 
     st.markdown('<div class="section-title">🏗️ GRU Architecture</div>', unsafe_allow_html=True)
     st.code("""
-Model: Sequential (GRU-based)
+Model: Sequential (PyTorch GRU-based)
 ─────────────────────────────────────────────
- Layer                    Output Shape
+ Layer                     Output Shape
 ─────────────────────────────────────────────
- GRU(128, return_seq=True)   (None, 1, 128)
- BatchNormalization           (None, 1, 128)
- Dropout(0.3)                 (None, 1, 128)
- GRU(64)                      (None, 64)
- BatchNormalization            (None, 64)
- Dropout(0.3)                  (None, 64)
- Dense(64, relu)               (None, 64)
- Dropout(0.2)                  (None, 64)
- Dense(6, softmax)             (None, 6)
+ gru1 (GRU)                 (None, 1, 128)
+ bn1 (BatchNorm1d)          (None, 1, 128)
+ gru2 (GRU)                 (None, 64)
+ bn2 (BatchNorm1d)          (None, 64)
+ fc1 (Linear + ReLU)        (None, 64)
+ fc2 (Linear + Logits)      (None, 6)
 ─────────────────────────────────────────────
 Optimizer : Adam
-Loss      : Categorical Crossentropy
-Callbacks : EarlyStopping (patience=5)
-    """, language="text")
+Loss      : CrossEntropyLoss
+""", language="text")
 
 # ══════════════════════════════════════════════════════════════════════════════
 # PAGE: ABOUT
@@ -424,5 +500,5 @@ elif page == "ℹ️ About":
     to model sequential dependencies efficiently.
 
     ### Tech Stack
-    `TensorFlow / Keras` · `scikit-learn` · `Streamlit` · `Python 3.10+`
+    `PyTorch` · `scikit-learn` · `Streamlit` · `Python 3.10+`
     """)
